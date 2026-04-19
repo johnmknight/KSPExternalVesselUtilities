@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KSPEVU — Vessel Viewer</title>
+<style>
+  :root {
+    --bg: #05080f;
+    --panel: #0c1422;
+    --panel-hi: #142338;
+    --fg: #c6d6ec;
+    --fg-dim: #6f86a6;
+    --accent: #4a9eff;
+    --nominal: #2ecc71;
+    --alarm: #e04a55;
+    --line: #4a9eff;
+    --fill: #1a2a45;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+               font-family: "Share Tech Mono", "IBM Plex Mono", Consolas, monospace; }
+  #scene { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 0; }
+  .hud { position: fixed; z-index: 2; background: rgba(12, 20, 34, 0.85);
+         border: 1px solid #1e3052; padding: 8px 12px; font-size: 11px;
+         letter-spacing: 0.03em; }
+  #hdr { top: 12px; left: 12px; min-width: 280px; }
+  #hdr h1 { margin: 0 0 4px; font-size: 16px; color: var(--accent);
+            letter-spacing: 0.1em; }
+  #hdr .sub { color: var(--fg-dim); font-size: 10px; }
+  #hdr .row { display: flex; justify-content: space-between; gap: 12px;
+              padding: 2px 0; }
+  #hdr .row .k { color: var(--fg-dim); }
+  #hdr .row .v { color: var(--fg); font-weight: 600; }
+  #status { top: 12px; right: 12px; font-size: 11px; }
+  #status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                  background: var(--alarm); margin-right: 6px; vertical-align: middle; }
+  #status .dot.ok { background: var(--nominal); }
+  #log { bottom: 12px; left: 12px; right: 12px; max-height: 120px; overflow-y: auto;
+         font-size: 10px; color: var(--fg-dim); }
+  #log .line { padding: 1px 0; font-family: inherit; }
+  #log .line .t { color: var(--fg-dim); margin-right: 8px; }
+
+  /* v0.8 shroud-edit controls */
+  .hud-btn { background: var(--panel-hi); color: var(--accent);
+             border: 1px solid #1e3052; padding: 4px 10px; cursor: pointer;
+             font-family: inherit; font-size: 10px; letter-spacing: 0.05em;
+             margin-right: 4px; }
+  .hud-btn:hover { border-color: var(--accent); }
+  .hud-btn.active { background: var(--accent); color: var(--bg);
+                    border-color: var(--accent); }
+  .hud-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  #shroud-controls { margin-top: 8px; padding-top: 8px;
+                     border-top: 1px solid #1e3052; }
+  #scene.edit-mode { cursor: crosshair; }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+
+<div id="hdr" class="hud">
+  <h1>VESSEL VIEWER</h1>
+  <div class="sub">KSPEVU · solid+wire schematic</div>
+  <div style="margin-top:8px">
+    <div class="row"><span class="k">VESSEL</span><span class="v" id="v-name">—</span></div>
+    <div class="row"><span class="k">PARTS</span><span class="v" id="v-parts">—</span></div>
+    <div class="row"><span class="k">HASH</span><span class="v" id="v-hash">—</span></div>
+    <div class="row"><span class="k">EXPORTED</span><span class="v" id="v-exp">—</span></div>
+  </div>
+  <div id="shroud-controls">
+    <div class="row" style="margin-bottom:6px">
+      <span class="k">SHROUDS</span>
+      <span class="v"><span id="v-shrouds-vis">0</span> / <span id="v-shrouds-tot">0</span></span>
+    </div>
+    <button id="btn-edit" class="hud-btn" disabled>EDIT SHROUDS</button>
+    <button id="btn-reset" class="hud-btn" disabled>RESET</button>
+  </div>
+</div>
+
+<div id="status" class="hud">
+  <div><span class="dot" id="mqtt-dot"></span>MQTT: <span id="mqtt-txt">—</span></div>
+  <div style="margin-top:4px"><span class="dot" id="glb-dot"></span>MODEL: <span id="glb-txt">—</span></div>
+</div>
+
+<div id="log" class="hud"></div>
+
+<script src="lib/three.min.js"></script>
+<script src="lib/GLTFLoader.js"></script>
+<script src="lib/mqtt.min.js"></script>
+
+<script>
+// ────────────────────────────────────────────────────────────────
+// KSPEVU vessel viewer
+// Subscribes to the KSPBridge MQTT broker, listens for
+// ksp/vessel_model/ready, fetches the referenced .glb, and renders
+// every part as a solid-fill + wireframe pair (opaque, dark palette).
+// ────────────────────────────────────────────────────────────────
+
+// ── Three.js scene setup ─────────────────────────────────────────
+const sceneEl = document.getElementById('scene');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05080f);
+
+const camera = new THREE.PerspectiveCamera(
+  45, window.innerWidth / window.innerHeight, 0.01, 100000);
+camera.position.set(6, 4, 6);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+sceneEl.appendChild(renderer.domElement);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Basic scene lighting — MeshBasicMaterial doesn't care about lights
+// so this is just here for any future material that does.
+scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+
+// ── Camera controls (minimal orbit) ──────────────────────────────
+let camTheta = Math.PI * 0.25;
+let camPhi = Math.PI * 0.2;
+let camDist = 10;
+function updateCamera() {
+  const x = camDist * Math.sin(camTheta) * Math.cos(camPhi);
+  const y = camDist * Math.sin(camPhi);
+  const z = camDist * Math.cos(camTheta) * Math.cos(camPhi);
+  camera.position.set(x, y, z);
+  camera.lookAt(0, 0, 0);
+}
+updateCamera();
+
+let dragging = false, lastX = 0, lastY = 0;
+sceneEl.addEventListener('mousedown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('mouseup', () => dragging = false);
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  camTheta -= (e.clientX - lastX) * 0.005;
+  camPhi   += (e.clientY - lastY) * 0.005;
+  camPhi = Math.max(-1.4, Math.min(1.4, camPhi));
+  lastX = e.clientX; lastY = e.clientY;
+  updateCamera();
+});
+sceneEl.addEventListener('wheel', (e) => {
+  camDist *= (e.deltaY > 0) ? 1.1 : 0.9;
+  camDist = Math.max(0.5, Math.min(200, camDist));
+  updateCamera();
+  e.preventDefault();
+}, { passive: false });
+
+// ── Vessel root (container for all loaded parts) ─────────────────
+let vesselRoot = null;
+function clearVessel() {
+  if (vesselRoot) {
+    scene.remove(vesselRoot);
+    vesselRoot.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+    });
+  }
+  vesselRoot = new THREE.Group();
+  scene.add(vesselRoot);
+  // NOTE: do not touch editMode here. clearVessel runs once at
+  // script-init before the shroud-state variables exist (they're
+  // declared with `let` further down); `typeof editMode` on a let
+  // variable in the TDZ throws ReferenceError, which would halt
+  // the whole script and kill the MQTT connection. If the user is
+  // mid-edit when a new vessel arrives, staying in edit mode is
+  // also fine - applyShroudVisibility in the new load handles it.
+}
+clearVessel();
+
+// Materials shared by every part — solid opaque fill + bright
+// wireframe edges + a brighter outline silhouette. Opaque: depth
+// testing handles occlusion correctly.
+const FILL_COLOR = 0x1a2a45;     // dark navy hull
+const LINE_COLOR = 0x4a9eff;     // cyan feature edges (interior detail)
+const OUTLINE_COLOR = 0x9ecbff;  // brighter cyan-white silhouette stroke
+const OUTLINE_SCALE = 1.015;     // 1.5% expansion of back-face hull
+function makeFillMaterial() {
+  // Double-sided so open-cylinder part geometry (tanks, shrouds)
+  // doesn't expose interior volumes when the camera angles down
+  // into an open end. KSP parts are typically modelled without end
+  // caps because adjacent stack parts visually close them; when a
+  // part has no neighbour, FrontSide culling reveals the empty
+  // interior and the back-of-cylinder geometry behind it.
+  //
+  // The inverted-hull outline renders first (BackSide,
+  // renderOrder:-1, depthWrite:false) and gets overpainted by this
+  // fill everywhere inside the silhouette; only the extra 1.5%
+  // outline scale survives at the edges.
+  return new THREE.MeshBasicMaterial({
+    color: FILL_COLOR,
+    side: THREE.DoubleSide,
+    transparent: false,
+    opacity: 1.0,
+  });
+}
+function makeLineMaterial() {
+  return new THREE.LineBasicMaterial({
+    color: LINE_COLOR,
+    // Knocked back to 0.55 so the dark navy fill underneath shows
+    // through clearly. Full-opacity cyan wireframe was overwhelming
+    // the fill on dense meshes.
+    transparent: true,
+    opacity: 0.55,
+  });
+}
+function makeOutlineMaterial() {
+  // Inverted-hull outline. Renders only the back-faces of a slightly
+  // enlarged copy of the geometry. depthWrite:false is critical —
+  // without it the outline back-faces write depth values that beat
+  // the polygonOffset-shifted fill, causing the outline to fill the
+  // entire silhouette area and hide the fill underneath. With
+  // depthWrite off, outline pixels never block the fill; the fill
+  // covers the inside of the silhouette and the outline pixels
+  // remain visible only where the fill doesn't cover (i.e., the
+  // silhouette stroke).
+  return new THREE.MeshBasicMaterial({
+    color: OUTLINE_COLOR,
+    side: THREE.BackSide,
+    transparent: false,
+    opacity: 1.0,
+    depthWrite: false,
+  });
+}
+
+// ── v0.8 shroud-edit state ──────────────────────────────────────
+//
+// Shroud nodes (glTF nodes whose extras.shroud === true) are tracked
+// in shroudGroups, keyed by jettisonName. Each group entry holds the
+// list of Object3D nodes (one per part that has a shroud with that
+// jettisonName) plus a "currently visible" flag derived from the
+// overrides.
+//
+// Default visibility is "all shrouds hidden" — schematic look. The
+// user clicks-to-add-to-overrides.show to bring specific shrouds
+// back. This matches the KronalVesselViewer aesthetic and keeps the
+// default render clean. Overrides persist per-design-hash via the
+// plugin's /overrides endpoint.
+const shroudGroups = new Map();   // jettisonName -> { nodes: [], visible: bool }
+let overrides = { show: [] };     // overrides loaded from server
+let editMode = false;             // raycaster click toggles only when true
+let currentHash = null;           // lets PUT know which file to write
+const raycaster = new THREE.Raycaster();
+const mouseNDC = new THREE.Vector2();
+
+// ── glTF load & render ──────────────────────────────────────────
+const loader = new THREE.GLTFLoader();
+let currentUrl = null;
+
+async function loadVessel(url, hash) {
+  if (url === currentUrl) return;
+  currentUrl = url;
+  currentHash = hash;
+  logEvent(`loading ${url}`);
+  setModelStatus(false, 'loading…');
+
+  // Fetch overrides in parallel with the glb load. Overrides file
+  // may not exist yet for a brand-new design; the server returns
+  // {} in that case, which we normalise to { show: [] }.
+  let overridesPromise = fetch(`/overrides/${hash}.json`)
+    .then(r => r.ok ? r.json() : {})
+    .then(o => (o && Array.isArray(o.show)) ? o : { show: [] })
+    .catch(() => ({ show: [] }));
+
+  loader.load(url, async (gltf) => {
+    clearVessel();
+    shroudGroups.clear();
+
+    // Collect mesh nodes FIRST, then decorate them after the traversal
+    // completes. Modifying the scene graph during traverse causes an
+    // infinite loop: each outline Mesh we add as a child gets visited
+    // by the ongoing traversal and treated as yet another mesh to
+    // decorate, which adds another outline to IT, forever. The
+    // browser hangs and the load never completes.
+    const meshNodes = [];
+    // Also collect shroud nodes. GLTFLoader copies glTF-node extras
+    // into Object3D.userData, so `userData.shroud === true` marks a
+    // node we want to track as a toggleable shroud. A shroud node's
+    // descendants may include a child Mesh (the shroud geometry); we
+    // hide/show the whole shroud node and its descendants as a unit.
+    const shroudNodes = [];
+    gltf.scene.traverse((node) => {
+      if (node.isMesh) meshNodes.push(node);
+      if (node.userData && node.userData.shroud === true) {
+        shroudNodes.push(node);
+      }
+    });
+    let meshCount = meshNodes.length;
+
+    for (const node of meshNodes) {
+      // Replace whatever material the glTF brought with our
+      // schematic fill. Leave the geometry alone.
+      node.material = makeFillMaterial();
+
+      // Inverted-hull outline child: a slightly enlarged copy of
+      // the geometry with side=BackSide, rendered first. Produces
+      // the bright silhouette stroke around the part.
+      const outline = new THREE.Mesh(node.geometry, makeOutlineMaterial());
+      outline.scale.set(OUTLINE_SCALE, OUTLINE_SCALE, OUTLINE_SCALE);
+      outline.renderOrder = -1;  // draw before the main fill
+      node.add(outline);
+
+      // Feature-edge overlay: EdgesGeometry only emits an edge
+      // where two adjacent triangles' normals diverge by more than
+      // the threshold angle. WireframeGeometry would draw every
+      // triangle edge — that turns curved hulls (fuel tanks, nose
+      // cones, engine bells) into a mess of triangulation noise
+      // following the mesher, instead of clean silhouette + feature
+      // lines like a real schematic. 30° catches real corners and
+      // hard creases without picking up smooth cylindrical seams.
+      const edges = new THREE.EdgesGeometry(node.geometry, 30);
+      const line = new THREE.LineSegments(edges, makeLineMaterial());
+      node.add(line);
+    }
+
+    // Group shroud nodes by jettisonName so toggling one name
+    // affects every part that shares that shroud identity (usually
+    // just one part, but multi-part kits can share). The raycaster
+    // click handler walks up from the hit mesh until it finds one
+    // of these shroud nodes, then flips that group's entry.
+    for (const sn of shroudNodes) {
+      const name = sn.userData.jettisonName || '(unnamed)';
+      if (!shroudGroups.has(name)) {
+        shroudGroups.set(name, { nodes: [], visible: false });
+      }
+      shroudGroups.get(name).nodes.push(sn);
+    }
+
+    // Frame the whole vessel in view.
+    vesselRoot.add(gltf.scene);
+    fitCameraToVessel();
+
+    // Wait for the overrides fetch, then apply effective visibility.
+    overrides = await overridesPromise;
+    if (!Array.isArray(overrides.show)) overrides.show = [];
+    applyShroudVisibility();
+
+    // Enable/disable edit buttons based on whether there are any
+    // shrouds in this vessel.
+    const hasShrouds = shroudGroups.size > 0;
+    document.getElementById('btn-edit').disabled = !hasShrouds;
+    document.getElementById('btn-reset').disabled = !hasShrouds;
+
+    logEvent(`loaded ${meshCount} meshes from ${hash.substring(0, 12)}… ` +
+             `(${shroudGroups.size} shroud${shroudGroups.size === 1 ? '' : 's'})`);
+    setModelStatus(true, `${meshCount} meshes`);
+  }, (ev) => {
+    // Progress callback — ignored for now.
+  }, (err) => {
+    logEvent('glTF load error: ' + (err.message || err));
+    setModelStatus(false, 'error');
+    currentUrl = null;
+  });
+}
+
+// ── Shroud visibility / edit-mode helpers ──────────────────────
+
+// Apply the effective visibility to every shroud group. In normal
+// mode: visible iff jettisonName in overrides.show. In edit mode:
+// ALL shrouds are visible so the user can see and click them, with
+// visual distinction between "currently kept" (in overrides.show)
+// and "currently hidden" (not in overrides.show).
+function applyShroudVisibility() {
+  const showSet = new Set(overrides.show || []);
+  let visibleCount = 0;
+  for (const [name, g] of shroudGroups) {
+    const kept = showSet.has(name);
+    const visible = editMode || kept;
+    if (visible) visibleCount++;
+    for (const sn of g.nodes) {
+      sn.visible = visible;
+      // In edit mode, style kept-vs-hidden so the user can tell
+      // which shrouds they've already opted in to.
+      sn.traverse((c) => {
+        if (c.isMesh && c.material && c !== sn) {
+          // Skip outline / edge children - they're separate Object3Ds
+          // (only the shroud's own MeshBasicMaterial fill should
+          // change colour; outlines already read their own material).
+        }
+      });
+    }
+    g.visible = visible;
+  }
+  document.getElementById('v-shrouds-vis').textContent = visibleCount;
+  document.getElementById('v-shrouds-tot').textContent = shroudGroups.size;
+}
+
+// Walk up from a raycast hit object until we find an Object3D whose
+// userData marks it as a shroud. Returns the shroud node or null.
+function findShroudAncestor(obj) {
+  let t = obj;
+  let safety = 32;
+  while (t && safety-- > 0) {
+    if (t.userData && t.userData.shroud === true) return t;
+    t = t.parent;
+  }
+  return null;
+}
+
+// Toggle a jettisonName in overrides.show and push to the server.
+async function toggleShroud(name) {
+  const showSet = new Set(overrides.show || []);
+  if (showSet.has(name)) {
+    showSet.delete(name);
+    logEvent(`shroud "${name}": hidden`);
+  } else {
+    showSet.add(name);
+    logEvent(`shroud "${name}": shown`);
+  }
+  overrides.show = Array.from(showSet);
+  applyShroudVisibility();
+  await saveOverrides();
+}
+
+async function saveOverrides() {
+  if (!currentHash) return;
+  try {
+    const res = await fetch(`/overrides/${currentHash}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(overrides),
+    });
+    if (!res.ok) logEvent(`save overrides: HTTP ${res.status}`);
+  } catch (err) {
+    logEvent('save overrides failed: ' + (err.message || err));
+  }
+}
+
+async function resetOverrides() {
+  overrides = { show: [] };
+  applyShroudVisibility();
+  await saveOverrides();
+  logEvent('overrides reset — all shrouds hidden');
+}
+
+function setEditMode(on) {
+  editMode = !!on;
+  document.getElementById('btn-edit').classList.toggle('active', editMode);
+  document.getElementById('scene').classList.toggle('edit-mode', editMode);
+  applyShroudVisibility();
+  if (editMode) logEvent('edit mode ON — click a shroud to toggle it');
+  else logEvent('edit mode OFF');
+}
+
+// Raycaster click handler. Only active in edit mode. We ignore the
+// initial mouse-down (that starts a drag for camera orbit) and hook
+// on mouse-up ONLY if the mouse barely moved (so dragging the camera
+// doesn't accidentally toggle shrouds).
+let clickStartX = 0, clickStartY = 0;
+sceneEl.addEventListener('mousedown', (e) => {
+  clickStartX = e.clientX; clickStartY = e.clientY;
+});
+sceneEl.addEventListener('mouseup', (e) => {
+  if (!editMode) return;
+  const dx = Math.abs(e.clientX - clickStartX);
+  const dy = Math.abs(e.clientY - clickStartY);
+  if (dx > 4 || dy > 4) return;  // that was a drag, not a click
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  mouseNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(mouseNDC, camera);
+
+  // Raycast against ALL shroud group meshes (visible or not; in edit
+  // mode everything's visible anyway). Walk up to find the shroud.
+  const hits = raycaster.intersectObject(vesselRoot, true);
+  for (const h of hits) {
+    const shroudNode = findShroudAncestor(h.object);
+    if (shroudNode) {
+      toggleShroud(shroudNode.userData.jettisonName || '(unnamed)');
+      return;
+    }
+  }
+  logEvent('edit: no shroud under click');
+});
+
+// Button wiring.
+document.getElementById('btn-edit').addEventListener('click', () => {
+  setEditMode(!editMode);
+});
+document.getElementById('btn-reset').addEventListener('click', resetOverrides);
+
+function fitCameraToVessel() {
+  if (!vesselRoot) return;
+  // Force matrix update so Box3.setFromObject sees the post-load
+  // transforms. Without this, the freshly-loaded glTF hierarchy
+  // can produce an empty box on the first frame.
+  vesselRoot.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(vesselRoot);
+  if (box.isEmpty()) {
+    logEvent('fit: bounding box empty');
+    return;
+  }
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const center = new THREE.Vector3();
+  box.getCenter(center);
+  vesselRoot.position.sub(center); // re-centre on origin
+  const maxDim = Math.max(size.x, size.y, size.z);
+  // Clamp so a freakishly small or large extent doesn't send the
+  // camera to 0.01 units (inside the ship) or past the far plane.
+  camDist = Math.max(0.5, Math.min(5000, maxDim * 2.2));
+  logEvent(`fit: size=${size.x.toFixed(1)}×${size.y.toFixed(1)}×${size.z.toFixed(1)} camDist=${camDist.toFixed(1)}`);
+  updateCamera();
+}
+
+// ── MQTT subscribe ──────────────────────────────────────────────
+// Connect to the broker via WebSocket on port 9002 (same endpoint
+// the FDO console uses). Consumer listens for ksp/vessel_model/ready
+// messages and triggers a fetch of the referenced .glb.
+const mqttUrl = (window.location.protocol === 'https:'
+  ? 'wss://' : 'ws://') + 'appserv1.local:9002';
+const mqttClient = mqtt.connect(mqttUrl, { reconnectPeriod: 3000 });
+
+mqttClient.on('connect', () => {
+  setMqttStatus(true, 'connected');
+  logEvent('MQTT connected: ' + mqttUrl);
+  mqttClient.subscribe('ksp/vessel_model/#');
+});
+
+mqttClient.on('close', () => {
+  setMqttStatus(false, 'disconnected');
+});
+
+mqttClient.on('message', (topic, payload) => {
+  try {
+    if (topic === 'ksp/vessel_model/ready') {
+      const d = JSON.parse(payload.toString());
+      document.getElementById('v-name').textContent = d.vesselName || '—';
+      document.getElementById('v-parts').textContent = d.partCount != null ? d.partCount : '—';
+      document.getElementById('v-hash').textContent = (d.structureHash || '').substring(0, 12) + '…';
+      document.getElementById('v-exp').textContent = d.exported ? 'fresh' : 'cache';
+      if (d.url) loadVessel(d.url, d.structureHash);
+    }
+  } catch (err) {
+    logEvent('parse error on ' + topic + ': ' + err.message);
+  }
+});
+
+// ── Small status / log helpers ───────────────────────────────────
+function setMqttStatus(ok, txt) {
+  document.getElementById('mqtt-dot').className = 'dot' + (ok ? ' ok' : '');
+  document.getElementById('mqtt-txt').textContent = txt;
+}
+function setModelStatus(ok, txt) {
+  document.getElementById('glb-dot').className = 'dot' + (ok ? ' ok' : '');
+  document.getElementById('glb-txt').textContent = txt;
+}
+function logEvent(msg) {
+  const d = document.getElementById('log');
+  const el = document.createElement('div');
+  el.className = 'line';
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8);
+  el.innerHTML = '<span class="t">' + ts + '</span>' + msg;
+  d.appendChild(el);
+  while (d.childNodes.length > 50) d.removeChild(d.firstChild);
+  d.scrollTop = d.scrollHeight;
+}
+setMqttStatus(false, 'connecting…');
+setModelStatus(false, 'idle');
+
+// ── Render loop ─────────────────────────────────────────────────
+function tick() {
+  requestAnimationFrame(tick);
+  renderer.render(scene, camera);
+}
+tick();
+</script>
+</body>
+</html>

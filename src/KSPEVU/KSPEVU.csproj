@@ -1,0 +1,104 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    KSPExternalVesselUtilities (KSPEVU) plugin build configuration.
+    Same toolchain as KSPBridge: .NET Framework 4.7.1 (Unity 2019.4
+    LTS Mono runtime), C# 7.3 language version, references to KSP's
+    Managed/ DLLs marked Private=false so they don't get redistributed.
+
+    The KSPRoot property locates the KSP install for both reference
+    resolution and the post-build deploy. Defaults to John's Steam
+    install path; override via env var or Directory.Build.props for
+    other machines.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net471</TargetFramework>
+    <AssemblyName>KSPEVU</AssemblyName>
+    <RootNamespace>KSPEVU</RootNamespace>
+    <LangVersion>7.3</LangVersion>
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <Company>John M. Knight</Company>
+    <Product>KSPExternalVesselUtilities</Product>
+    <Copyright>Copyright (c) 2026 John M. Knight</Copyright>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DebugType>portable</DebugType>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <KSPRoot Condition="'$(KSPRoot)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Kerbal Space Program</KSPRoot>
+    <KSPManaged>$(KSPRoot)\KSP_x64_Data\Managed</KSPManaged>
+    <KSPGameData>$(KSPRoot)\GameData\KSPEVU</KSPGameData>
+  </PropertyGroup>
+
+  <!--
+    MQTT client library. Same version as KSPBridge uses: 4.3.7.1207 is
+    the last 4.x release and the last version to support .NET Framework
+    (5.x drops it). Zero runtime dependencies on the net461 build
+    (which our net471 target consumes).
+  -->
+  <ItemGroup>
+    <PackageReference Include="MQTTnet" Version="4.3.7.1207" />
+    <PackageReference Include="MQTTnet.Extensions.ManagedClient" Version="4.3.7.1207" />
+    <!--
+      glTF writing is hand-rolled in Export/GlbWriter.cs — no NuGet
+      dependency. SharpGLTF was tried first but its System.Text.Json
+      / System.Memory transitive deps fail to load in KSP's Mono
+      runtime (ReflectionTypeLoadException at startup). The .glb
+      binary container is simple enough that a custom writer is
+      smaller and more reliable than wrestling with library deps.
+    -->
+  </ItemGroup>
+
+  <!-- KSP / Unity references — compile-only, never copied to output. -->
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(KSPManaged)\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp-firstpass">
+      <HintPath>$(KSPManaged)\Assembly-CSharp-firstpass.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(KSPManaged)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(KSPManaged)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(KSPManaged)\UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>$(KSPManaged)\UnityEngine.AnimationModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule">
+      <HintPath>$(KSPManaged)\UnityEngine.JSONSerializeModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!--
+    Post-build deploy. Copies every DLL the plugin produces (including
+    any future NuGet runtime dependencies) into the live KSP install
+    so iteration cycles are: edit → build → restart KSP.
+    Settings.cfg and viewer/ assets are NOT touched — those are
+    user-editable / authored separately and copied once on first install.
+  -->
+  <Target Name="DeployToKSP" AfterTargets="Build">
+    <ItemGroup>
+      <DeployFiles Include="$(OutputPath)*.dll" />
+    </ItemGroup>
+    <MakeDir Directories="$(KSPGameData)\Plugins" />
+    <Copy SourceFiles="@(DeployFiles)" DestinationFolder="$(KSPGameData)\Plugins" ContinueOnError="true" />
+    <Message Importance="high" Text="Deployed @(DeployFiles->'%(Filename)%(Extension)', ', ') to $(KSPGameData)\Plugins" />
+  </Target>
+
+</Project>

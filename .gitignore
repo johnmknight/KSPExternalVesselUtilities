@@ -1,0 +1,35 @@
+# Build output
+bin/
+obj/
+
+# Visual Studio / Rider / JetBrains
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# NuGet
+packages/
+*.nupkg
+
+# Logs
+*.log
+
+# OS cruft
+Thumbs.db
+.DS_Store
+
+# Local override files (developer-specific KSP paths, etc.)
+*.local.props
+
+# Root-level body / vessel map images — iteration artifacts
+/*.jpg
+/*.png
+/*.jpeg
+/*.webp
+
+# Generated vessel cache — we don't want user's cached craft geometry in VCS
+GameData/KSPEVU/Cache/*.glb
+GameData/KSPEVU/Cache/index.json
